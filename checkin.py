@@ -1,9 +1,6 @@
 """BBXY daily check-in using Python's standard library only."""
 
 import datetime as dt
-import html
-from html.parser import HTMLParser
-import http.cookiejar
 import json
 import os
 from pathlib import Path
@@ -22,25 +19,6 @@ class CheckinError(Exception):
     pass
 
 
-class LoginForm(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.in_form = False
-        self.hidden = {}
-
-    def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
-        if tag == "form":
-            self.in_form = attrs.get("id") == "login_form"
-        if tag == "input" and self.in_form and attrs.get("type") == "hidden":
-            if attrs.get("name"):
-                self.hidden[attrs["name"]] = attrs.get("value", "")
-
-    def handle_endtag(self, tag):
-        if tag == "form":
-            self.in_form = False
-
-
 class SameOriginRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if urllib.parse.urlsplit(newurl).netloc != "www.bbxy01.net" or not newurl.startswith("https://"):
@@ -48,11 +26,16 @@ class SameOriginRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def request(opener, path, data=None):
-    headers = {"User-Agent": "Mozilla/5.0 BBXY-Daily-Checkin/1.0", "Referer": BASE_URL + "/user"}
+def request(opener, path, data=None, token=None):
+    headers = {"User-Agent": "Mozilla/5.0 BBXY-Daily-Checkin/2.0",
+               "Referer": BASE_URL + "/user", "Accept": "application/json",
+               "Content-Language": "zh-CN"}
+    if token:
+        headers["Authorization"] = token
     if data is not None:
         headers.update({"Origin": BASE_URL, "X-Requested-With": "XMLHttpRequest",
-                        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"})
+                        "Content-Type": "application/json"})
+        data = json.dumps(data, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(BASE_URL + path, data=data, headers=headers)
     # A lost POST response can mean the check-in succeeded. Repeating is safe:
     # the server limits check-in to once per day, and the final page is verified.
@@ -62,9 +45,9 @@ def request(opener, path, data=None):
                 return response.read().decode("utf-8"), response.geturl()
         except urllib.error.HTTPError as exc:
             if exc.code not in (429, 500, 502, 503, 504):
-                raise CheckinError(f"网站请求失败，HTTP {exc.code}。") from None
+                raise CheckinError(f"{req.get_method()} {path} 请求失败，HTTP {exc.code}；请检查登录凭据、验证要求或接口变化。") from None
             if attempt == 2:
-                raise CheckinError(f"网站暂时不可用，HTTP {exc.code}，已重试。") from None
+                raise CheckinError(f"{req.get_method()} {path} 暂时不可用，HTTP {exc.code}，已重试。") from None
         except (urllib.error.URLError, TimeoutError, OSError):
             if attempt == 2:
                 raise CheckinError("网络连接失败或超时，已重试。") from None
@@ -81,49 +64,50 @@ def json_object(text):
     return value
 
 
-def successful(value):
-    return value is True or (isinstance(value, (int, float)) and value > 0) or value == "1"
+LOGIN_PATH = "/api/v1/bbxy/passport/login"
+CHECKIN_PATH = "/api/v1/bbxy/checkin"
 
 
-def button_state(text):
-    match = re.search(r'<button\b(?=[^>]*(?:\bid=[\"\']checkin[\"\']|\bclass=[\"\'][^\"\']*\bstudio-checkin\b))[^>]*>(.*?)</button>', text, re.S | re.I)
-    if not match:
-        return None
-    label = html.unescape(re.sub(r"<[^>]*>", "", match.group(1))).strip()
-    return "already_checked_in" if "已签到" in label else "ready"
+def api_data(body):
+    data = json_object(body).get("data")
+    if not isinstance(data, dict):
+        raise CheckinError("接口缺少预期的 data 对象，网站接口可能已变化。")
+    return data
+
+
+def checked_in(opener, token):
+    body, _ = request(opener, CHECKIN_PATH, token=token)
+    state = api_data(body).get("checked_in")
+    if not isinstance(state, bool):
+        raise CheckinError("签到状态接口缺少有效的 checked_in 布尔值。")
+    return state
 
 
 def run(email, password, opener=None):
     if not email or not password:
         raise CheckinError("缺少 BBXY_EMAIL 或 BBXY_PASSWORD，请配置 GitHub Actions Secrets。")
     if opener is None:
-        opener = urllib.request.build_opener(
-            SameOriginRedirect(), urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
-    login_page, _ = request(opener, "/v2/login")
-    if re.search(r"\bgeetest\s*=\s*1\b", login_page):
-        raise CheckinError("网站已开启验证码，需要人工处理。")
-    form = LoginForm()
-    form.feed(login_page)
-    fields = dict(form.hidden)
-    fields.update({"email": email, "passwd": password, "code_2fa": "", "2fa-code": "", "remember_me": "1"})
-    login_result, _ = request(opener, "/v2/login", urllib.parse.urlencode(fields).encode())
-    if not successful(json_object(login_result).get("ret")):
-        # Never print server login responses, which may contain credentials.
-        raise CheckinError("登录失败，请检查 Secrets、账号状态、二步验证或验证码。")
-    page, url = request(opener, "/user")
-    if urllib.parse.urlsplit(url).path.rstrip("/") != "/user" or button_state(page) is None:
-        raise CheckinError("登录后未找到签到按钮，无法确认登录状态或页面已变化。")
-    if button_state(page) == "already_checked_in":
+        opener = urllib.request.build_opener(SameOriginRedirect())
+    body, _ = request(opener, LOGIN_PATH, {"email": email, "password": password})
+    login = api_data(body)
+    if login.get("second_factor"):
+        raise CheckinError("登录需要二步验证，请人工处理。")
+    # The website sends auth_data verbatim, without adding a Bearer prefix.
+    # token is a separate response field and must not replace auth_data.
+    token = login.get("auth_data")
+    if not isinstance(token, str) or not token.strip():
+        raise CheckinError("登录失败，未取得 auth_data；请检查 Secrets、账号或验证要求。")
+    if checked_in(opener, token):
         return {"status": "already_checked_in", "message": "今日已签到", "reward_mb": None}
-    body, _ = request(opener, "/user/checkin", b"")
-    result = json_object(body)
-    verified_page, verified_url = request(opener, "/user")
-    if (urllib.parse.urlsplit(verified_url).path.rstrip("/") != "/user"
-            or button_state(verified_page) != "already_checked_in"):
-        raise CheckinError("签到后页面未显示今日已签到，无法确认成功。")
-    if not successful(result.get("ret")):
-        # Another execution may have checked in between our GET and POST.
-        return {"status": "already_checked_in", "message": "页面已确认今日签到完成", "reward_mb": None}
+    body, _ = request(opener, CHECKIN_PATH, {}, token=token)
+    result = api_data(body)
+    code = result.get("code")
+    if code not in ("ok", "already"):
+        raise CheckinError("签到接口未返回 ok 或 already，无法确认成功。")
+    if not checked_in(opener, token):
+        raise CheckinError("签到后查询未确认 checked_in=true，无法确认成功。")
+    if code == "already":
+        return {"status": "already_checked_in", "message": "今日已签到", "reward_mb": None}
     reward = re.search(r"获得了?\s*([\d.]+)\s*MB", str(result.get("msg", "")), re.I)
     return {"status": "checked_in", "message": "签到成功", "reward_mb": reward.group(1) if reward else None}
 

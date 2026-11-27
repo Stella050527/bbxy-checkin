@@ -77,12 +77,14 @@ python -m unittest discover -s tests -v
 
 ## 实现与验证范围
 
-1. GET `/v2/login` 获取页面、隐藏字段与 Cookie。
-2. POST `/v2/login` 提交 `email`、`passwd` 和空二步验证字段，使用 CookieJar 保持会话。
-3. GET `/user` 验证登录状态；根据 `studio-checkin` 按钮判断当天是否已签到。网站已签到时可能没有 `id="checkin"`。
-4. 尚未签到则 POST `/user/checkin`，随后重新 GET `/user` 确认“今日已签到”。接口返回成功但页面未确认仍视为失败。
-5. 网络超时、429 和临时服务器错误最多尝试 3 次。登录失败、验证码、非 JSON、页面变化均返回非零退出码，使 GitHub Actions 报红。账号启用二步验证或网站开启验证码时需人工处理，不绕过验证。
+2026-11-27 网站升级后，旧 POST `/v2/login` 和 `/user/checkin` 返回 HTTP 405。本版本适配新 JSON API：
 
-已参考用户提供的 `csu-checkin` Actions 示例，沿用定时/手动触发、最小权限、并发控制、离线测试等结构。该范本使用 QQ SMTP；本项目按要求使用 GitHub 原生通知。
+1. POST `/api/v1/bbxy/passport/login`，JSON 字段为 `email` 和 `password`。
+2. 从返回的 `data.auth_data` 取得认证值，原样写入后续请求的 `Authorization` 请求头，不自行添加 Bearer 前缀，也不使用响应中另一个 `token` 字段。
+3. GET `/api/v1/bbxy/checkin`，严格检查 `data.checked_in` 布尔值。当天已签到则直接成功退出，不再提交。
+4. 尚未签到则 POST `/api/v1/bbxy/checkin`，发送空 JSON 对象。只接受 `data.code` 为 `ok` 或 `already`，随后再次 GET 确认 `checked_in=true`；未确认时返回失败。
+5. 网络超时、429 和临时服务器错误最多尝试 3 次。二步验证要求、认证失败、非 JSON 或未知业务结果均返回非零退出码。错误输出包含请求方法和接口路径，便于定位，不输出密码、认证令牌或服务端原始错误正文。
 
-2026-10-30 已用真实账号在全新 Python CookieJar 中验证账号密码登录和“今日已签到”识别，也直接验证了 POST 签到端点返回当天已签到（`ret: 0`），随后页面再次确认已签到。签到端点及字段来自实际网站请求与前端脚本。此前浏览器实际签到成功；本次开发时当天已签到，因此 Python 新增流量的路径由离线测试覆盖，尚未在 GitHub runner 上执行。上传后按第 3 节手动验收，验证 GitHub 出口网络的实际连通性。不会把本地成功等同于云端已验证。
+仍然只需要原有 `BBXY_EMAIL`、`BBXY_PASSWORD` 两个 Secrets，工作流时间、手动执行、原生邮件通知与结果产物保留 14 天的配置保持不变。认证值仅存在于本次 Python 进程内，不写进文件或 GitHub 产物。
+
+2026-11-27 已完成新版真实登录、实际签到（获得 6522MB 流量）以及签到后的状态复查。离线测试覆盖认证字段选择、JSON 请求格式、重复执行、并发已签到、二步验证、异常响应与成功后状态确认。GitHub runner 的本次修复需推送后手动运行验收。
